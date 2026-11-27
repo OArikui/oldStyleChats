@@ -12,6 +12,8 @@ config.js                        FUNCTIONS_BASE_URL のみ
 supabase/schema.sql              テーブル・RLS 定義
 supabase/functions/api/index.ts  API 本体（POST /functions/v1/api）
 tests/acceptance.test.mjs        受け入れ条件の自動確認（Node.js）
+SPEC.md                          仕様書
+VERSION                          バージョン（v0.1.0）
 ```
 
 ## セットアップ

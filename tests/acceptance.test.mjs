@@ -152,7 +152,7 @@ test("リポジトリ内に CSS が無い / innerHTML にユーザー入力を�
   walk(root);
   for (const file of files) {
     if (file === self) continue; // 検査用の正規表現自身は除外する
-    if (file.endsWith("-prompt.md")) continue; // 仕様書の記述は実装ファイルではない
+    if (file.endsWith(".md")) continue; // ドキュメント内の CSS 用語の記述は実装ファイルではない
     const text = readFileSync(file, "utf8");
     assert.equal(/<style\b/i.test(text), false, `style element in ${file}`);
     assert.equal(/\bstyle\s*=/.test(text), false, `style attribute in ${file}`);
