@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>古典掲示板チャット</title>
+</head>
+<body>
+<h1>古典掲示板チャット</h1>
+<hr>
+
+<p id="status"></p>
+
+<div id="view-register">
+<h2>新規登録</h2>
+<form id="register-form">
+<p>ユーザー名（3〜16文字 / 英数字と _ / 大文字小文字を区別しません）: <input id="register-username" type="text" autocomplete="off"></p>
+<p>秘密鍵（数字12桁）: <input id="register-secret" type="text" inputmode="numeric" autocomplete="off"></p>
+<p><input type="submit" value="登録する"></p>
+</form>
+<p>秘密鍵を忘れた場合の復旧手段はありません。必ず紙などにメモして保管してください。再登録する場合は別のユーザー名を使ってください。</p>
+<p><a href="#" id="to-login">ログインへ</a></p>
+</div>
+
+<div id="view-login" hidden>
+<h2>ログイン</h2>
+<form id="challenge-form">
+<p>ユーザー名: <input id="login-username" type="text" autocomplete="off"></p>
+<p><input type="submit" value="チャレンジを発行する"></p>
+</form>
+<div id="challenge-area" hidden>
+<p>チャレンジ: <strong id="challenge-value"></strong>（5分間有効 / 一度だけ使用できます）</p>
+<pre id="calc-instructions"></pre>
+<form id="verify-form">
+<p>応答（6桁）: <input id="login-response" type="text" inputmode="numeric" autocomplete="off"></p>
+<p><input type="submit" value="ログインする"></p>
+</form>
+</div>
+<p><a href="#" id="to-register">新規登録へ</a></p>
+</div>
+
+<div id="view-lobby" hidden>
+<h2>ロビー</h2>
+<p>ユーザー名: <span id="lobby-username"></span></p>
+<hr>
+<h3>ルームを作る</h3>
+<form id="create-room-form">
+<p>ルーム名（任意 / 1〜40文字）: <input id="room-name" type="text" autocomplete="off"></p>
+<p><input type="submit" value="ルームを作成する"></p>
+</form>
+<h3>ルームに入る</h3>
+<form id="join-room-form">
+<p>セッションID（12文字 / 大文字小文字を区別します）: <input id="join-public-id" type="text" autocomplete="off"></p>
+<p><input type="submit" value="入室する"></p>
+</form>
+<p>IDを知っていることが入室の資格です。ページを閉じたり再読み込みした場合は、もう一度IDを入力してください。</p>
+<h3>自分が host のルーム（管理用）</h3>
+<ul id="hosted-rooms"></ul>
+<p><a href="#" id="logout-link">ログアウト</a></p>
+</div>
+
+<div id="view-room" hidden>
+<h2>ルーム: <span id="room-title"></span></h2>
+<p>セッションID: <strong id="room-public-id"></strong></p>
+<p>このIDを伝えた人だけが入室できます。再読み込みすると入室状態は解除されます。</p>
+<p>参加したことのある人:</p>
+<ul id="room-participants"></ul>
+<p><a href="#" id="refresh-link">更新</a> / <a href="#" id="prev-link">前の100件</a> / <a href="#" id="exit-link">ロビーへ戻る</a></p>
+<table>
+<tbody id="messages-body"></tbody>
+</table>
+<hr>
+<h3>発言する</h3>
+<form id="post-form">
+<p>本文（1〜500文字 / 改行可）:<br><textarea id="post-body" rows="4" cols="60"></textarea></p>
+<p><input type="submit" value="投稿する"></p>
+</form>
+<div id="host-controls" hidden>
+<hr>
+<h3>host 操作</h3>
+<p><a href="#" id="rotate-link">セッションIDを変更する（旧IDは即時無効になります）</a></p>
+<p><a href="#" id="delete-link">ルームを削除する（履歴も削除されます）</a></p>
+</div>
+</div>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
