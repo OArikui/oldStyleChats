@@ -457,7 +457,7 @@ async function dispatch(action: string, params: Record<string, unknown>, req: Re
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders });
   const path = new URL(req.url).pathname;
-  if (req.method !== "POST" || path !== "/") return json({ error: "not_found" }, 404);
+  if (req.method !== "POST" || path !== "/api") return json({ error: "not_found" }, 404);
   try {
     const body = await req.json();
     if (!body || typeof body !== "object") fail("invalid_request");
