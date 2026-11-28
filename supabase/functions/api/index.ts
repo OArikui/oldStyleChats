@@ -118,9 +118,21 @@ async function newPublicId(): Promise<string> {
   fail("id_generation_failed", 500);
 }
 
-function dbFail(error: { code?: string; message?: string } | null): never {
-  if (error?.code === "23505") fail("conflict", 409);
-  fail("db_error", 500);
+function dbFail(error: {
+    code?: string;
+    message?: string;
+    details?: string;
+    hint?: string;
+} | null): never {
+    if (error?.code === "23505") {
+          fail("conflict", 409);
+    }
+
+    if (error) {
+          console.error("database operation failed");
+    }
+
+    fail("db_error", 500);
 }
 
 async function requireToken(req: Request): Promise<string> {
@@ -466,7 +478,7 @@ Deno.serve(async (req: Request) => {
     return json(result, 200);
   } catch (err) {
     if (err instanceof ApiError) return json({ error: err.code }, err.status);
-    console.error("unexpected error", err instanceof Error ? err.message : err);
+    console.error("unexpected API error");
     return json({ error: "internal_error" }, 500);
   }
 });
