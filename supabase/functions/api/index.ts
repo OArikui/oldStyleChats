@@ -18,17 +18,21 @@ const corsHeaders: Record<string, string> = {
 };
 
 const USERNAME_RE = /^[A-Za-z0-9_]{3,16}$/;
-const SECRET_RE = /^[0-9]{12}$/;
-const RESPONSE_RE = /^[0-9]{6}$/;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const CHALLENGE_WINDOW_MS = 60 * 60 * 1000;
-const CHALLENGE_LIMIT = 10;
-const MAX_ATTEMPTS = 5;
 const MAX_BODY_LENGTH = 500;
 const PAGE_SIZE = 100;
+
+// パスワード認証のパラメータ（SPEC.md 3.2 と一致させる）。
+const PASSWORD_MIN_LENGTH = 8;
+const PASSWORD_MAX_LENGTH = 128;
+const PBKDF2_ITERATIONS = 210000;
+const PBKDF2_SALT_BYTES = 16;
+const PBKDF2_KEY_BYTES = 32;
+// 存在しないユーザー名でも同じ計算量を費やすためのダミー値（認証には使わない）。
+const DUMMY_PASSWORD = "dummy-password-for-timing";
+const DUMMY_SALT = "0".repeat(PBKDF2_SALT_BYTES * 2);
 
 class ApiError extends Error {
   code: string;
@@ -59,13 +63,44 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function computeResponse(secret: string, challenge: string): string {
-  let x = Number(challenge);
-  for (const ch of secret) {
-    const d = Number(ch);
-    x = ((x + d) * (d + 17)) % 1000000;
-  }
-  return String(x).padStart(6, "0");
+function passwordText(value: unknown): string {
+  return value == null ? "" : String(value);
+}
+
+function validPasswordLength(password: string): boolean {
+  return password.length >= PASSWORD_MIN_LENGTH && password.length <= PASSWORD_MAX_LENGTH;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// PBKDF2-HMAC-SHA-256（ソルト付き・ストレッチング）。方式とパラメータは SPEC.md 3.2 に記載。
+async function pbkdf2Hex(password: string, saltHex: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      hash: "SHA-256",
+      salt: hexToBytes(saltHex),
+      iterations: PBKDF2_ITERATIONS,
+    },
+    key,
+    PBKDF2_KEY_BYTES * 8,
+  );
+  return bytesToHex(new Uint8Array(bits));
 }
 
 // 長さが固定の文字列を定数時間で比較する。
@@ -105,10 +140,6 @@ function randomString(chars: string, length: number): string {
   return out;
 }
 
-function randomChallenge(): string {
-  return String(randomInt(1000000)).padStart(6, "0");
-}
-
 async function newPublicId(): Promise<string> {
   for (let i = 0; i < 20; i++) {
     const candidate = randomString(PUBLIC_ID_CHARS, 12);
@@ -119,20 +150,20 @@ async function newPublicId(): Promise<string> {
 }
 
 function dbFail(error: {
-    code?: string;
-    message?: string;
-    details?: string;
-    hint?: string;
+  code?: string;
+  message?: string;
+  details?: string;
+  hint?: string;
 } | null): never {
-    if (error?.code === "23505") {
-          fail("conflict", 409);
-    }
+  if (error?.code === "23505") {
+    fail("conflict", 409);
+  }
 
-    if (error) {
-          console.error("database operation failed");
-    }
+  if (error) {
+    console.error("database operation failed");
+  }
 
-    fail("db_error", 500);
+  fail("db_error", 500);
 }
 
 async function requireToken(req: Request): Promise<string> {
@@ -181,11 +212,29 @@ async function usernameOf(userId: string): Promise<string> {
   return data.username as string;
 }
 
+async function issueSession(userId: string) {
+  const token = randomHex(32);
+  const tokenHash = await sha256hex(token);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  const { error } = await db.from("sessions").insert({
+    user_id: userId,
+    token_hash: tokenHash,
+    expires_at: expiresAt,
+  });
+  if (error) dbFail(error);
+  return { token, username: await usernameOf(userId), expires_at: expiresAt };
+}
+
+// ログイン失敗時はユーザーの存在有無にかかわらず同一のエラーを返す。
+function invalidCredentials(): never {
+  fail("invalid_credentials", 401);
+}
+
 async function register(params: Record<string, unknown>) {
   const username = String(params.username ?? "");
-  const secret = String(params.secret ?? "");
+  const password = passwordText(params.password);
   if (!USERNAME_RE.test(username)) fail("invalid_username");
-  if (!SECRET_RE.test(secret)) fail("invalid_secret");
+  if (!validPasswordLength(password)) fail("invalid_password");
   const key = lower(username);
   const { data: inserted, error: insertError } = await db
     .from("users")
@@ -196,99 +245,53 @@ async function register(params: Record<string, unknown>) {
     if (insertError.code === "23505") fail("username_taken", 409);
     dbFail(insertError);
   }
+  // 平文は保存しない。ソルトはユーザーごとに暗号乱数で生成する。
+  const salt = randomHex(PBKDF2_SALT_BYTES);
+  const hash = await pbkdf2Hex(password, salt);
   const { error: secretError } = await db
     .from("user_secrets")
-    .insert({ user_id: inserted.id, secret_digits: secret });
+    .insert({ user_id: inserted.id, password_hash: hash, password_salt: salt });
   if (secretError) dbFail(secretError);
   return { username };
 }
 
-async function challenge(params: Record<string, unknown>) {
+async function login(params: Record<string, unknown>) {
   const username = String(params.username ?? "");
-  if (!USERNAME_RE.test(username)) fail("invalid_username");
-  const key = lower(username);
-  const now = Date.now();
-  const since = new Date(now - CHALLENGE_WINDOW_MS).toISOString();
-  const { count, error: countError } = await db
-    .from("auth_challenges")
-    .select("id", { count: "exact", head: true })
-    .eq("username_lower", key)
-    .gte("created_at", since);
-  if (countError) dbFail(countError);
-  if ((count ?? 0) >= CHALLENGE_LIMIT) fail("rate_limited", 429);
+  const password = passwordText(params.password);
 
-  // 新しいチャレンジを発行したら古い未使用チャレンジは無効化する。
-  const { error: invalidateError } = await db
-    .from("auth_challenges")
-    .update({ used_at: nowIso() })
-    .eq("username_lower", key)
-    .is("used_at", null);
-  if (invalidateError) dbFail(invalidateError);
+  // 形式不正でも、存在しないユーザー名と同じ計算量・同じエラーにする。
+  if (!USERNAME_RE.test(username) || !validPasswordLength(password)) {
+    await pbkdf2Hex(DUMMY_PASSWORD, DUMMY_SALT);
+    invalidCredentials();
+  }
 
-  const { data: user } = await db.from("users").select("id").eq("username_lower", key).maybeSingle();
-  const value = randomChallenge();
-  const expiresAt = new Date(now + CHALLENGE_TTL_MS).toISOString();
-  const { error: insertError } = await db.from("auth_challenges").insert({
-    username_lower: key,
-    user_id: user?.id ?? null, // 存在しないユーザーにも同じ形のチャレンジを返す
-    challenge: value,
-    expires_at: expiresAt,
-    used_at: null,
-    attempts: 0,
-  });
-  if (insertError) dbFail(insertError);
-  return { challenge: value, expires_at: expiresAt };
-}
-
-async function verify(params: Record<string, unknown>) {
-  const key = lower(params.username);
-  const response = String(params.response ?? "");
-  if (!RESPONSE_RE.test(response)) fail("invalid_response", 401);
-
-  const { data: ch, error: chError } = await db
-    .from("auth_challenges")
-    .select("id, user_id, challenge, expires_at, attempts")
-    .eq("username_lower", key)
-    .is("used_at", null)
-    .gte("expires_at", nowIso())
-    .order("created_at", { ascending: false })
-    .limit(1)
+  const { data: user, error: userError } = await db
+    .from("users")
+    .select("id, username")
+    .eq("username_lower", lower(username))
     .maybeSingle();
-  if (chError) dbFail(chError);
-  if (!ch) fail("invalid_challenge", 400);
-  if (ch.attempts >= MAX_ATTEMPTS) {
-    await db.from("auth_challenges").update({ used_at: nowIso() }).eq("id", ch.id);
-    fail("too_many_attempts", 429);
+  if (userError) dbFail(userError);
+  if (!user) {
+    await pbkdf2Hex(DUMMY_PASSWORD, DUMMY_SALT);
+    invalidCredentials();
   }
 
-  let expected = "------";
-  if (ch.user_id) {
-    const { data: secretRow } = await db
-      .from("user_secrets")
-      .select("secret_digits")
-      .eq("user_id", ch.user_id)
-      .maybeSingle();
-    if (secretRow) expected = computeResponse(secretRow.secret_digits, ch.challenge as string);
+  const { data: cred, error: credError } = await db
+    .from("user_secrets")
+    .select("password_hash, password_salt")
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (credError) dbFail(credError);
+  if (!cred) {
+    // 旧方式のままのユーザー（移行対象外）。存在しない場合と同じ扱いにする。
+    await pbkdf2Hex(DUMMY_PASSWORD, DUMMY_SALT);
+    invalidCredentials();
   }
 
-  const ok = constantTimeEqual(response, expected);
-  const { error: updateError } = await db
-    .from("auth_challenges")
-    .update({ attempts: ch.attempts + 1, used_at: ok ? nowIso() : null })
-    .eq("id", ch.id);
-  if (updateError) dbFail(updateError);
-  if (!ok || !ch.user_id) fail("invalid_response", 401);
+  const actual = await pbkdf2Hex(password, cred.password_salt as string);
+  if (!constantTimeEqual(actual, cred.password_hash as string)) invalidCredentials();
 
-  const token = randomHex(32);
-  const tokenHash = await sha256hex(token);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-  const { error: sessionError } = await db.from("sessions").insert({
-    user_id: ch.user_id,
-    token_hash: tokenHash,
-    expires_at: expiresAt,
-  });
-  if (sessionError) dbFail(sessionError);
-  return { token, username: await usernameOf(ch.user_id as string), expires_at: expiresAt };
+  return issueSession(user.id as string);
 }
 
 async function logout(req: Request) {
@@ -452,8 +455,7 @@ async function postMessage(req: Request, params: Record<string, unknown>) {
 async function dispatch(action: string, params: Record<string, unknown>, req: Request) {
   switch (action) {
     case "register": return register(params);
-    case "challenge": return challenge(params);
-    case "verify": return verify(params);
+    case "login": return login(params);
     case "logout": return logout(req);
     case "create_room": return createRoom(req, params);
     case "join_room": return joinRoom(req, params);

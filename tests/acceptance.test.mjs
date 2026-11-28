@@ -6,9 +6,12 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 import app from "../app.js";
-const { computeResponse, createApi, SESSION_KEY, MOCK_KEY } = app;
+const { createApi, SESSION_KEY, MOCK_KEY } = app;
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+
+const ALICE_PASSWORD = "alice-pass-1234";
+const BOB_PASSWORD = "bob-pass-5678";
 
 function memoryStorage() {
   const map = new Map();
@@ -30,65 +33,48 @@ async function expectError(promise, code, status) {
   }
 }
 
-async function login(api, username, secret) {
-  const { challenge } = await api("challenge", { username });
-  const response = computeResponse(secret, challenge);
-  const result = await api("verify", { username, response });
+async function login(api, username, password) {
+  const result = await api("login", { username, password });
   return result.token;
 }
 
-test("検算例: S=427081936517, C=038190 → 954872", () => {
-  const secret = "427081936517";
-  const steps = [];
-  let x = Number("038190");
-  for (const c of secret) {
-    const d = Number(c);
-    x = ((x + d) * (d + 17)) % 1000000;
-    steps.push(String(x).padStart(6, "0"));
-  }
-  assert.equal(steps.join(" "), "802074 239444 746824 696008 400400 207218 387902 758100 436438 601746 831446 954872");
-  assert.equal(computeResponse(secret, "038190"), "954872");
-  assert.equal(computeResponse(secret, "000001").length, 6);
-});
-
-test("チャレンジの再利用・期限切れ・6回目の verify・存在しないユーザー", async () => {
+test("パスワード認証: 登録・ログイン・失敗時の統一エラー", async () => {
   const storage = memoryStorage();
   const api = createApi("", storage);
-  const secret = "427081936517";
-  await api("register", { username: "alice", secret });
-  await expectError(api("register", { username: "ALICE", secret }), "username_taken", 409);
 
-  const first = await api("challenge", { username: "alice" });
-  assert.match(first.challenge, /^[0-9]{6}$/);
-  for (let i = 0; i < 5; i++) {
-    await expectError(api("verify", { username: "alice", response: "000000" }), "invalid_response", 401);
-  }
-  await expectError(api("verify", { username: "alice", response: "000000" }), "too_many_attempts", 429);
+  await expectError(api("register", { username: "alice", password: "short12" }), "invalid_password", 400);
+  await api("register", { username: "alice", password: ALICE_PASSWORD });
+  await expectError(api("register", { username: "ALICE", password: ALICE_PASSWORD }), "username_taken", 409);
 
-  const second = await api("challenge", { username: "alice" });
-  const good = computeResponse(secret, second.challenge);
-  const session = await api("verify", { username: "alice", response: good });
+  const session = await api("login", { username: "alice", password: ALICE_PASSWORD });
   assert.match(session.token, /^[0-9a-f]{64}$/);
-  await expectError(api("verify", { username: "alice", response: good }), "invalid_challenge", 400);
+  assert.equal(session.username, "alice");
 
-  const third = await api("challenge", { username: "alice" });
+  // ユーザー名は大文字小文字を区別しない。
+  const upper = await api("login", { username: "ALICE", password: ALICE_PASSWORD });
+  assert.equal(upper.username, "alice");
+
+  // 誤パスワード・存在しないユーザー・短すぎるパスワードは同じエラーになる。
+  await expectError(api("login", { username: "alice", password: "wrong-password" }), "invalid_credentials", 401);
+  await expectError(api("login", { username: "ghostuser", password: "wrong-password" }), "invalid_credentials", 401);
+  await expectError(api("login", { username: "alice", password: "short" }), "invalid_credentials", 401);
+
+  // 平文パスワードは保存しない（モックも同じ形）。
   const state = JSON.parse(storage.getItem(MOCK_KEY));
-  state.challenges.alice.expires_at = new Date(Date.now() - 1000).toISOString();
-  storage.setItem(MOCK_KEY, JSON.stringify(state));
-  // バックエンドは生成時に state を読み込むので、期限切れ状態は新しい api インスタンスで確認する。
-  const expiredApi = createApi("", storage);
-  await expectError(expiredApi("verify", { username: "alice", response: computeResponse(secret, third.challenge) }), "invalid_challenge", 400);
+  const stored = state.credentials[state.users.alice.id];
+  assert.match(stored.hash, /^[0-9a-f]{64}$/);
+  assert.match(stored.salt, /^[0-9a-f]{32}$/);
+  assert.equal(JSON.stringify(state).includes(ALICE_PASSWORD), false);
 
-  const ghost = await api("challenge", { username: "ghostuser" });
-  assert.match(ghost.challenge, /^[0-9]{6}$/);
-  await expectError(api("verify", { username: "ghostuser", response: "123456" }), "invalid_response", 401);
+  await api("logout", {}, session.token);
+  await expectError(api("get_messages", { public_id: "AAAAAAAAAAAA" }, session.token), "unauthorized", 401);
 });
 
 test("モックモードの登録→ログイン→ルーム作成→投稿→ID変更", async () => {
   const storage = memoryStorage();
   const api = createApi("", storage);
-  await api("register", { username: "alice", secret: "427081936517" });
-  const aliceToken = await login(api, "alice", "427081936517");
+  await api("register", { username: "alice", password: ALICE_PASSWORD });
+  const aliceToken = await login(api, "alice", ALICE_PASSWORD);
   assert.equal(storage.getItem(SESSION_KEY), null); // UI が保存する前に API 側は触らない
 
   const room = await api("create_room", { name: "一般" }, aliceToken);
@@ -110,8 +96,8 @@ test("モックモードの登録→ログイン→ルーム作成→投稿→ID
   assert.equal(before.messages[0].username, "alice");
   assert.equal(before.is_host, true);
 
-  await api("register", { username: "bob", secret: "123456789012" });
-  const bobToken = await login(api, "bob", "123456789012");
+  await api("register", { username: "bob", password: BOB_PASSWORD });
+  const bobToken = await login(api, "bob", BOB_PASSWORD);
   const bobJoined = await api("join_room", { public_id: room.public_id }, bobToken);
   assert.equal(bobJoined.is_host, false);
   await expectError(api("rotate_room_id", { public_id: room.public_id }, bobToken), "forbidden", 403);
@@ -129,6 +115,20 @@ test("モックモードの登録→ログイン→ルーム作成→投稿→ID
 
   await api("logout", {}, bobToken);
   await expectError(api("get_messages", { public_id: rotated.public_id }, bobToken), "unauthorized", 401);
+});
+
+test("schema.sql と Edge Function がパスワードハッシュ方式になっている", () => {
+  const sql = readFileSync(join(root, "supabase", "schema.sql"), "utf8");
+  assert.match(sql, /password_hash text not null/);
+  assert.match(sql, /password_salt text not null/);
+  assert.equal(sql.includes("secret_digits"), false);
+  assert.equal(sql.includes("create table if not exists auth_challenges"), false);
+
+  const api = readFileSync(join(root, "supabase", "functions", "api", "index.ts"), "utf8");
+  assert.equal(/case "challenge"/.test(api), false);
+  assert.equal(/case "verify"/.test(api), false);
+  assert.match(api, /case "login"/);
+  assert.equal(/secret_digits/.test(api), false);
 });
 
 test("room_participants に user_id カラムが無い", () => {

@@ -15,27 +15,20 @@
 <h2>新規登録</h2>
 <form id="register-form">
 <p>ユーザー名（3〜16文字 / 英数字と _ / 大文字小文字を区別しません）: <input id="register-username" type="text" autocomplete="off"></p>
-<p>秘密鍵（数字12桁）: <input id="register-secret" type="text" inputmode="numeric" autocomplete="off"></p>
+<p>パスワード（8文字以上 / 128文字まで）: <input id="register-password" type="password" autocomplete="new-password"></p>
 <p><input type="submit" value="登録する"></p>
 </form>
-<p>秘密鍵を忘れた場合の復旧手段はありません。必ず紙などにメモして保管してください。再登録する場合は別のユーザー名を使ってください。</p>
+<p>パスワードを忘れた場合の復旧手段はありません。再登録する場合は別のユーザー名を使ってください。</p>
 <p><a href="#" id="to-login">ログインへ</a></p>
 </div>
 
 <div id="view-login" hidden>
 <h2>ログイン</h2>
-<form id="challenge-form">
+<form id="login-form">
 <p>ユーザー名: <input id="login-username" type="text" autocomplete="off"></p>
-<p><input type="submit" value="チャレンジを発行する"></p>
-</form>
-<div id="challenge-area" hidden>
-<p>チャレンジ: <strong id="challenge-value"></strong>（5分間有効 / 一度だけ使用できます）</p>
-<pre id="calc-instructions"></pre>
-<form id="verify-form">
-<p>応答（6桁）: <input id="login-response" type="text" inputmode="numeric" autocomplete="off"></p>
+<p>パスワード: <input id="login-password" type="password" autocomplete="current-password"></p>
 <p><input type="submit" value="ログインする"></p>
 </form>
-</div>
 <p><a href="#" id="to-register">新規登録へ</a></p>
 </div>
 

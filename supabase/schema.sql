@@ -1,5 +1,13 @@
 -- GitHub Pages + Supabase 古典掲示板チャット用スキーマ
 -- Supabase SQL Editor でそのまま実行する。anon / authenticated には一切公開しない。
+--
+-- 既存プロジェクトへ適用する場合の注意:
+--   このファイルは create table if not exists のため、既存テーブルの定義は変わらない。
+--   パスワード認証へ切り替えるときは、先に次の2文を実行してから本ファイルを流す。
+--     drop table if exists auth_challenges;
+--     drop table if exists user_secrets;
+--   既存ユーザーのパスワードは移行しない（browser_test_01 などの既存テストユーザーは
+--   ログインできなくなるため、同じユーザー名で再登録する）。users / rooms / messages は残る。
 
 create extension if not exists pgcrypto;
 
@@ -10,23 +18,13 @@ create table if not exists users (
   created_at timestamptz not null default now()
 );
 
+-- パスワードは平文で保存しない。PBKDF2-HMAC-SHA-256 のハッシュとソルトのみ保持する。
+-- パラメータ（反復回数 210000 / ソルト 16バイト / 導出鍵 32バイト）は SPEC.md 3.2 を参照。
 create table if not exists user_secrets (
   user_id uuid primary key references users(id) on delete cascade,
-  secret_digits text not null check (secret_digits ~ '^[0-9]{12}$')
+  password_hash text not null check (password_hash ~ '^[0-9a-f]{64}$'),
+  password_salt text not null check (password_salt ~ '^[0-9a-f]{32}$')
 );
-
-create table if not exists auth_challenges (
-  id uuid primary key default gen_random_uuid(),
-  username_lower text not null,                            -- ユーザー名ごとの発行回数制限・検索用
-  user_id uuid references users(id) on delete cascade,     -- 存在しないユーザー名向けは null（応答の形を揃える）
-  challenge text not null check (challenge ~ '^[0-9]{6}$'),
-  expires_at timestamptz not null,
-  used_at timestamptz,
-  attempts integer not null default 0,
-  created_at timestamptz not null default now()
-);
-create index if not exists auth_challenges_lookup_idx
-  on auth_challenges (username_lower, used_at, created_at desc);
 
 create table if not exists sessions (
   id uuid primary key default gen_random_uuid(),
@@ -65,7 +63,6 @@ create index if not exists messages_room_no_idx on messages (room_id, no);
 
 alter table users enable row level security;
 alter table user_secrets enable row level security;
-alter table auth_challenges enable row level security;
 alter table sessions enable row level security;
 alter table rooms enable row level security;
 alter table room_participants enable row level security;

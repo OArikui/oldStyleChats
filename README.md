@@ -1,4 +1,4 @@
-# 古典掲示板チャット（GitHub Pages + Supabase） v0.1.0
+# 古典掲示板チャット（GitHub Pages + Supabase） v0.2.0
 
 CSS を使わない、ブラウザ標準表示の半閉鎖チャット／掲示板です。
 フロントは GitHub Pages の静的ファイルのみ、バックエンドは Supabase の Edge Function 1本に集約しています。
@@ -13,7 +13,7 @@ supabase/schema.sql              テーブル・RLS 定義
 supabase/functions/api/index.ts  API 本体（POST /functions/v1/api）
 tests/acceptance.test.mjs        受け入れ条件の自動確認（Node.js）
 SPEC.md                          仕様書
-VERSION                          バージョン（v0.1.0）
+VERSION                          バージョン（v0.2.0）
 ```
 
 ## セットアップ
@@ -36,16 +36,14 @@ VERSION                          バージョン（v0.1.0）
 ## 認証のしくみ
 
 - ユーザー名は 3〜16文字の `[A-Za-z0-9_]`。大文字小文字を区別せず一意。表示名は登録時の表記を保持する。
-- 内部ユーザーID（UUID）を必ず作り、セッション・チャレンジ・秘密鍵・host 権限・発言者はすべてこの ID で参照する。ユーザー名を主キーとして各テーブルへ複製しない。内部IDは UI と API レスポンスに出さない。
-- 秘密鍵は数字12桁。登録時にだけ HTTPS で送信し、`user_secrets` に保存する。RLS のみで anon / authenticated からアクセス不可（service_role のみ）。忘れた場合の復旧手段はない。
-- ログインはチャレンジ・レスポンス方式:
-
-  1. サーバが6桁のチャレンジ `C` を発行（5分有効・1回のみ・新しい発行で古いものは無効）。
-  2. `X = C`（6桁の数）として、秘密鍵 `S` の桁 `d` を左から順に12回、`X = (X + d) × (d + 17)` を計算し、結果の下6桁だけを次の `X` にする。
-  3. 最終的な `X` を6桁にしたものが応答 `R`。サーバは同じ計算を定数時間比較で検証する。
-  4. 例: `S=427081936517`, `C=038190` → `802074 → 239444 → 746824 → 696008 → 400400 → 207218 → 387902 → 758100 → 436438 → 601746 → 831446 → 954872` → `R=954872`
-  5. 一致すると64桁 hex のセッショントークンを発行。DB には SHA-256 ハッシュのみ保存（7日間）。フロントは localStorage に保持し、`X-Session-Token` ヘッダで送る。ログアウトで即時無効化。
-  6. 同一チャレンジの verify は最大5回。チャレンジ発行は1時間に10回まで。存在しないユーザー名にも同じ形式のチャレンジを返すが、verify は必ず失敗する。
+- 内部ユーザーID（UUID）を必ず作り、セッション・パスワード・host 権限・発言者はすべてこの ID で参照する。ユーザー名を主キーとして各テーブルへ複製しない。内部IDは UI と API レスポンスに出さない。
+- パスワードは 8文字以上128文字以下。平文は保存せず、`user_secrets` に PBKDF2-HMAC-SHA-256 のハッシュとソルトのみを保存する（反復回数 210,000 / ソルト16バイト / 導出鍵32バイト）。RLS により anon / authenticated からアクセス不可（service_role のみ）。忘れた場合の復旧手段はない。
+- ログインはユーザー名＋パスワード:
+  1. `register` でユーザー名とパスワードを登録する。サーバー側でパスワードをハッシュ化して保存する。
+  2. `login` で照合する。照合は定数時間比較。失敗時はユーザーの存在有無にかかわらず `invalid_credentials`（401）を返し、存在しないユーザー名でもダミーのハッシュ計算を同回数行う。
+  3. 一致すると64桁 hex のセッショントークンを発行。DB には SHA-256 ハッシュのみ保存（7日間）。フロントは localStorage に保持し、`X-Session-Token` ヘッダで送る。ログアウトで即時無効化。
+  4. ログイン試行のレート制限は未実装（将来課題）。
+- 既存ユーザー（旧・12桁秘密鍵方式）は移行しない。`browser_test_01` などの既存テストユーザーは再登録が必要。
 
 ## ルーム
 
@@ -60,9 +58,8 @@ VERSION                          バージョン（v0.1.0）
 
 | action | 認証 | リクエスト | レスポンス |
 | --- | --- | --- | --- |
-| `register` | 不要 | `{username, secret}` | `{username}` |
-| `challenge` | 不要 | `{username}` | `{challenge, expires_at}` |
-| `verify` | 不要 | `{username, response}` | `{token, username, expires_at}` |
+| `register` | 不要 | `{username, password}` | `{username}` |
+| `login` | 不要 | `{username, password}` | `{token, username, expires_at}` |
 | `logout` | 要 | - | `{ok:true}` |
 | `create_room` | 要 | `{name}` | `{public_id, name}` |
 | `join_room` | 要 | `{public_id}` | `{name, is_host, participants}` |
@@ -83,8 +80,9 @@ node --test tests/acceptance.test.mjs
 
 テストで確認している項目:
 
-- 検算例（`S=427081936517`, `C=038190` → `954872`）
-- チャレンジの再利用・期限切れ・6回目の verify の失敗
+- パスワード8文字未満の登録が `invalid_password` で拒否されること
+- 誤パスワード・存在しないユーザーが同じ `invalid_credentials` になること
+- 平文パスワードが保存されないこと（ハッシュ64桁・ソルト32桁のみ）
 - ルーム再入室がID入力制であること（localStorage に `public_id` を保存しない）
 - `room_participants` に `user_id` カラムが無いこと
 - ID変更後も旧IDでは入室できず、新IDで変更前の履歴が見えること
@@ -96,5 +94,5 @@ node --test tests/acceptance.test.mjs
 ## 要確認（仕様から判断に迷った点）
 
 1. Supabase の API ゲートウェイは `apikey` ヘッダ（public anon キー）を要求する場合があります。仕様は「`config.js` には `FUNCTIONS_BASE_URL` のみ」ため、`index.html` のメタタグから任意で読む実装にしています（未設定ならヘッダを送りません）。実環境で 401 になる場合は、秘密情報ではない anon キーをメタタグに設定してください。
-2. チャレンジの発行回数制限と、存在しないユーザー名への見かけ上のチャレンジ返却を統一して実装するため、`auth_challenges` に `username_lower` と `created_at` を追加しています（仕様の列はすべて維持）。
+2. パスワード認証へ切り替える際は、`schema.sql` 適用前に `drop table if exists auth_challenges;` と `drop table if exists user_secrets;` を実行してください（`create table if not exists` では既存テーブルの定義が変わらないため）。既存ユーザーは再登録が必要です。
 3. この環境に Deno が入っていないため Edge Function の `deno check` は未実施です。Node.js で `app.js` の構文チェックとモックモードの受け入れテストは実施済みです。

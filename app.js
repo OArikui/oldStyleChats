@@ -2,43 +2,71 @@
   "use strict";
 
   var USERNAME_RE = /^[A-Za-z0-9_]{3,16}$/;
-  var SECRET_RE = /^[0-9]{12}$/;
-  var RESPONSE_RE = /^[0-9]{6}$/;
   var PUBLIC_ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  var CHALLENGE_TTL_MS = 5 * 60 * 1000;
   var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-  var CHALLENGE_WINDOW_MS = 60 * 60 * 1000;
-  var CHALLENGE_LIMIT = 10;
-  var MAX_ATTEMPTS = 5;
   var PAGE_SIZE = 100;
   var MAX_BODY_LENGTH = 500;
+
+  // パスワード認証のパラメータ（Edge Function / SPEC.md 3.2 と一致させる）。
+  var PASSWORD_MIN_LENGTH = 8;
+  var PASSWORD_MAX_LENGTH = 128;
+  var PBKDF2_ITERATIONS = 210000;
+  var PBKDF2_SALT_BYTES = 16;
+  var PBKDF2_KEY_BYTES = 32;
+  var DUMMY_PASSWORD = "dummy-password-for-timing";
+  var DUMMY_SALT = new Array(PBKDF2_SALT_BYTES * 2 + 1).join("0");
+
   var SESSION_KEY = "classicChat.sessionToken";
   var USERNAME_KEY = "classicChat.username";
   var MOCK_KEY = "classicChat.mockState";
 
-  var CALC_INSTRUCTIONS = [
-    "計算手順（電卓で計算してください）:",
-    "1. 初期値 X = チャレンジの6桁の数（先行ゼロは 0 として読む）",
-    "2. 秘密鍵の桁 d を左から1桁ずつ、12桁すべてについて次を繰り返す:",
-    "     X = (X + d) x (d + 17)",
-    "     結果の下6桁だけを新しい X とする（7桁以上は切り捨てる）",
-    "3. 12桁終わったときの X を6桁（先行ゼロを補う）にしたものが応答です。",
-    "",
-    "検算例: 秘密鍵 427081936517 / チャレンジ 038190 のとき",
-    " 802074 -> 239444 -> 746824 -> 696008 -> 400400 -> 207218 ->",
-    " 387902 -> 758100 -> 436438 -> 601746 -> 831446 -> 954872",
-    " したがって応答は 954872 です。",
-    "",
-    "計算を間違えた場合は、もう一度チャレンジを発行して最初からやり直してください。"
-  ].join("\n");
+  function passwordText(value) {
+    return value == null ? "" : String(value);
+  }
 
-  function computeResponse(secret, challenge) {
-    var x = Number(challenge);
-    for (var i = 0; i < secret.length; i++) {
-      var d = Number(secret.charAt(i));
-      x = ((x + d) * (d + 17)) % 1000000;
+  function validPassword(value) {
+    var password = passwordText(value);
+    return password.length >= PASSWORD_MIN_LENGTH && password.length <= PASSWORD_MAX_LENGTH;
+  }
+
+  function subtleCrypto() {
+    var c = global.crypto;
+    if (c && c.subtle) return c.subtle;
+    if (typeof require === "function") {
+      try {
+        var nc = require("crypto");
+        if (nc && nc.webcrypto && nc.webcrypto.subtle) return nc.webcrypto.subtle;
+      } catch (e) { /* ignore */ }
     }
-    return String(x).padStart(6, "0");
+    return null;
+  }
+
+  function hexToBytes(hex) {
+    var out = new Uint8Array(hex.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+    return out;
+  }
+
+  // PBKDF2-HMAC-SHA-256（ソルト付き・ストレッチング）。
+  function pbkdf2Hex(password, saltHex) {
+    var subtle = subtleCrypto();
+    if (!subtle) return Promise.reject(new Error("crypto_unavailable"));
+    var encoder = new TextEncoder();
+    return subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]).then(function (key) {
+      return subtle.deriveBits(
+        { name: "PBKDF2", hash: "SHA-256", salt: hexToBytes(saltHex), iterations: PBKDF2_ITERATIONS },
+        key,
+        PBKDF2_KEY_BYTES * 8
+      );
+    }).then(function (bits) {
+      return bytesToHex(new Uint8Array(bits));
+    });
   }
 
   function constantTimeEqual(a, b) {
@@ -91,10 +119,6 @@
     return out;
   }
 
-  function randomChallenge() {
-    return String(randomInt(1000000)).padStart(6, "0");
-  }
-
   function randomPublicId() {
     return randomString(PUBLIC_ID_CHARS, 12);
   }
@@ -126,13 +150,11 @@
   function emptyState() {
     return {
       users: {},
-      secrets: {},
-      challenges: {},
+      credentials: {},
       sessions: {},
       rooms: {},
       participants: {},
-      messages: {},
-      issueLog: {}
+      messages: {}
     };
   }
 
@@ -145,6 +167,7 @@
     } catch (e) {
       state = emptyState();
     }
+    if (!state.credentials) state.credentials = {}; // 旧形式の保存データとの互換
 
     function save() {
       try { storage.setItem(MOCK_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
@@ -187,62 +210,36 @@
       switch (action) {
         case "register":
           if (!USERNAME_RE.test(params.username || "")) fail("invalid_username", 400);
-          if (!SECRET_RE.test(params.secret || "")) fail("invalid_secret", 400);
+          if (!validPassword(params.password)) fail("invalid_password", 400);
           key = lower(params.username);
           if (state.users[key]) fail("username_taken", 409);
           user = { id: uuidLike(), username: params.username, created_at: nowIso() };
-          state.users[key] = user;
-          state.secrets[user.id] = params.secret;
-          save();
-          return { username: user.username };
-
-        case "challenge":
-          key = lower(params.username);
-          if (!USERNAME_RE.test(params.username || "")) fail("invalid_username", 400);
-          var now = Date.now();
-          state.issueLog[key] = (state.issueLog[key] || []).filter(function (t) { return t > now - CHALLENGE_WINDOW_MS; });
-          if (state.issueLog[key].length >= CHALLENGE_LIMIT) fail("rate_limited", 429);
-          state.issueLog[key].push(now);
-          Object.keys(state.challenges).forEach(function (k) {
-            if (k === key && !state.challenges[k].used_at) state.challenges[k].used_at = nowIso();
+          var salt = randomHex(PBKDF2_SALT_BYTES);
+          return pbkdf2Hex(passwordText(params.password), salt).then(function (hash) {
+            state.users[key] = user;
+            state.credentials[user.id] = { hash: hash, salt: salt };
+            save();
+            return { username: user.username };
           });
-          user = state.users[key];
-          var challengeValue = randomChallenge();
-          state.challenges[key] = {
-            challenge: challengeValue,
-            user_id: user ? user.id : null,
-            expires_at: new Date(now + CHALLENGE_TTL_MS).toISOString(),
-            used_at: null,
-            attempts: 0
-          };
-          save();
-          return { challenge: challengeValue, expires_at: state.challenges[key].expires_at };
 
-        case "verify":
+        case "login":
           key = lower(params.username);
-          if (!RESPONSE_RE.test(params.response || "")) fail("invalid_response", 401);
-          var ch = state.challenges[key];
-          if (!ch || ch.used_at || Date.parse(ch.expires_at) <= Date.now()) fail("invalid_challenge", 400);
-          if (ch.attempts >= MAX_ATTEMPTS) {
-            ch.used_at = nowIso();
-            save();
-            fail("too_many_attempts", 429);
+          user = state.users[key] || null;
+          var cred = user ? state.credentials[user.id] : null;
+          if (!user || !cred) {
+            // 存在しないユーザー名でも同じ計算量を費やし、同じエラーを返す。
+            return pbkdf2Hex(DUMMY_PASSWORD, DUMMY_SALT).then(function () {
+              fail("invalid_credentials", 401);
+            });
           }
-          var secret = ch.user_id ? state.secrets[ch.user_id] : null;
-          var expected = secret ? computeResponse(secret, ch.challenge) : "------";
-          ch.attempts += 1;
-          if (!constantTimeEqual(params.response, expected)) {
+          return pbkdf2Hex(passwordText(params.password), cred.salt).then(function (hash) {
+            if (!constantTimeEqual(hash, cred.hash)) fail("invalid_credentials", 401);
+            var newToken = randomHex(32);
+            var expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+            state.sessions[newToken] = { user_id: user.id, expires_at: expiresAt };
             save();
-            fail("invalid_response", 401);
-          }
-          ch.used_at = nowIso();
-          user = ch.user_id ? state.users[key] : null;
-          if (!user) fail("invalid_response", 401);
-          var token = randomHex(32);
-          var expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
-          state.sessions[token] = { user_id: user.id, expires_at: expiresAt };
-          save();
-          return { token: token, username: user.username, expires_at: expiresAt };
+            return { token: newToken, username: user.username, expires_at: expiresAt };
+          });
 
         case "logout":
           requireAuth(token);
@@ -396,7 +393,6 @@
     var views = ["register", "login", "lobby", "room"];
     var token = global.localStorage.getItem(SESSION_KEY) || "";
     var currentUser = global.localStorage.getItem(USERNAME_KEY) || "";
-    var pendingUsername = "";
     var publicId = "";
     var isHost = false;
     var known = new Map();
@@ -486,40 +482,31 @@
 
     $("register-form").addEventListener("submit", guard(function () {
       var username = $("register-username").value;
-      var secret = $("register-secret").value;
+      var password = $("register-password").value;
       if (!USERNAME_RE.test(username)) throw new Error("invalid_username");
-      if (!SECRET_RE.test(secret)) throw new Error("invalid_secret");
-      return api("register", { username: username, secret: secret }, "").then(function (result) {
+      if (!validPassword(password)) throw new Error("invalid_password");
+      return api("register", { username: username, password: password }, "").then(function (result) {
         $("register-username").value = "";
-        $("register-secret").value = "";
-        pendingUsername = result.username;
+        $("register-password").value = "";
         $("login-username").value = result.username;
-        $("challenge-area").hidden = true;
+        $("login-password").value = "";
         show("login");
-        setStatus("登録しました。ログインしてください。秘密鍵はメモ済みですか？");
+        setStatus("登録しました。ログインしてください。");
       });
     }));
 
-    $("challenge-form").addEventListener("submit", guard(function () {
-      pendingUsername = $("login-username").value;
-      return api("challenge", { username: pendingUsername }, "").then(function (result) {
-        $("challenge-value").textContent = result.challenge;
-        $("calc-instructions").textContent = CALC_INSTRUCTIONS;
-        $("login-response").value = "";
-        $("challenge-area").hidden = false;
-        setStatus("");
-      });
-    }));
-
-    $("verify-form").addEventListener("submit", guard(function () {
-      return api("verify", { username: pendingUsername, response: $("login-response").value }, "").then(function (result) {
+    $("login-form").addEventListener("submit", guard(function () {
+      var username = $("login-username").value;
+      var password = $("login-password").value;
+      if (!USERNAME_RE.test(username)) throw new Error("invalid_username");
+      if (!validPassword(password)) throw new Error("invalid_password");
+      return api("login", { username: username, password: password }, "").then(function (result) {
         token = result.token;
         currentUser = result.username;
         global.localStorage.setItem(SESSION_KEY, token);
         global.localStorage.setItem(USERNAME_KEY, currentUser);
         $("lobby-username").textContent = currentUser;
-        $("challenge-area").hidden = true;
-        $("login-response").value = "";
+        $("login-password").value = "";
         show("lobby");
         return loadHosted();
       });
@@ -612,7 +599,6 @@
   }
 
   var exported = {
-    computeResponse: computeResponse,
     constantTimeEqual: constantTimeEqual,
     createApi: createApi,
     createMockBackend: createMockBackend,
